@@ -1,0 +1,11 @@
+{
+ "base_md5": "87a1054bcc863b390ec1b1f6d3264580",
+ "modA_md5": "d4a69db468a588b266a8cf31b7704eca",
+ "modB_md5": "89713230e55f57f4e7d1cd37b89abd23",
+ "aes_enc": "d92f8345e6cd85732d4722a6490af45c71f5c3ced8c3623477e4830a47059071",
+ "base_entries": [
+  "data/emotes/idle.bac",
+  "data/shaders/char.emb",
+  "rootfile.txt"
+ ]
+}
