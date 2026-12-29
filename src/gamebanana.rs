@@ -30,9 +30,13 @@ pub struct GbMod {
 
 #[derive(Debug, Clone)]
 pub struct GbFile {
+    /// the file's id on GameBanana — the most reliable update signal
+    pub id: u64,
     pub name: String,
     pub size: u64,
     pub url: String,
+    /// upload timestamp (unix seconds; 0 when unknown)
+    pub date: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -175,9 +179,11 @@ pub fn detail(id: u64) -> Result<GbDetail, String> {
             continue;
         }
         files.push(GbFile {
+            id: n(f, "_idRow").max(0) as u64,
             name: s(f, "_sFile"),
             size: n(f, "_nFilesize").max(0) as u64,
             url,
+            date: n(f, "_tsDateAdded"),
         });
     }
     if !files.is_empty() {
@@ -206,6 +212,33 @@ pub fn has_update(installed_version: &str, installed_updated: &str, remote: &GbM
         }
     }
     false
+}
+
+/// The file an install/update should fetch: the LATEST one on the mod's page
+/// (newest upload date, then highest file id — the highest version).
+pub fn best_file(detail: &GbDetail) -> Option<&GbFile> {
+    detail
+        .files
+        .iter()
+        .max_by_key(|f| (f.date, f.id))
+}
+
+/// Detail-based update check for one installed mod: when both sides have a
+/// file id, a different (higher) file id IS the update — that also catches
+/// mods whose author did not bump the version string. Without file ids the
+/// version/date comparison decides.
+pub fn detail_has_update(
+    installed_version: &str,
+    installed_updated: &str,
+    installed_file_id: &str,
+    detail: &GbDetail,
+) -> bool {
+    if let (Some(f), Ok(ifid)) = (best_file(detail), installed_file_id.trim().parse::<u64>()) {
+        if f.id > 0 {
+            return f.id != ifid;
+        }
+    }
+    has_update(installed_version, installed_updated, &detail.base)
 }
 
 pub fn supported_archive(path: &Path) -> bool {
@@ -262,7 +295,9 @@ pub fn install(
         .cloned();
     // the site's identifiers always travel with the install; the descriptive
     // fields only FILL what the package itself does not carry (a zip exported
-    // by the loader keeps its own richer mod.txt)
+    // by the loader keeps its own richer mod.txt). gb_file_id is the exact
+    // file this copy was built from — the update check compares against it.
+    let file_id = best_file(remote).map(|f| f.id.to_string()).unwrap_or_default();
     let credits = remote.authors.join(", ");
     let images = fetch_metadata_images(remote);
     let (name, count, img_note) = mods::import_path_meta(
@@ -272,6 +307,7 @@ pub fn install(
             ("gb_id", id.clone()),
             ("gb_version", remote.base.version.clone()),
             ("gb_updated", remote.base.updated_date.clone()),
+            ("gb_file_id", file_id),
             ("gb_profile", remote.base.profile.clone()),
             ("gb_name", remote.base.name.clone()),
         ],
@@ -284,11 +320,17 @@ pub fn install(
         &images,
     )?;
     // Replace the previously installed copy of this GameBanana mod (it may
-    // have renamed itself) and keep its enabled flag and priority.
+    // have renamed itself) and keep its enabled flag and priority. The old
+    // mod folder is deleted when the new copy has a different name, so no
+    // stale files are left behind.
     let replaced = old.is_some();
     if let Some(o) = old {
         if o.name != name {
             st.mods.retain(|m| m.name != o.name);
+            let old_dir = st.mod_dir(&o.name);
+            if old_dir != st.mod_dir(&name) {
+                let _ = std::fs::remove_dir_all(old_dir);
+            }
         }
         if let Some(m) = st.mods.iter_mut().find(|m| m.name == name) {
             m.enabled = o.enabled;

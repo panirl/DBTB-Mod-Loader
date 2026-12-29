@@ -240,19 +240,53 @@ fn version_from_stem(stem: &str) -> String {
     String::new()
 }
 
+/// Push a downloaded zip/exe file as a local release (version from its name).
+/// `seen` keeps the same file from appearing twice.
+fn push_release_file(out: &mut Vec<LocalRelease>, seen: &mut std::collections::HashSet<PathBuf>, p: &Path) {
+    let ext = p
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if ext != "exe" && ext != "zip" {
+        return;
+    }
+    if !seen.insert(p.to_path_buf()) {
+        return;
+    }
+    let stem = p
+        .file_stem()
+        .map(|x| x.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let version = version_from_stem(&stem);
+    let version = if version.is_empty() { stem } else { version };
+    out.push(LocalRelease {
+        version,
+        name: p
+            .file_name()
+            .map(|x| x.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        path: p.to_path_buf(),
+        kind: kind_from_path(p),
+    });
+}
+
 /// Scan a folder for previously downloaded releases. Supports:
 /// - `releases/<version>/release.json` (portable extraction or installer link)
 /// - `releases/<version>/<exe>.exe`
-/// - `releases/<version>/<portable>.zip`
 /// - `releases/<file>.exe|zip` directly
+/// - `releases/downloads/<tag>/<file>.zip|exe` — release zips kept by the
+///   updater (the only artifact an update leaves behind)
 pub fn scan_releases(dir: &Path) -> Vec<LocalRelease> {
     let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<PathBuf> = Default::default();
     let Ok(rd) = std::fs::read_dir(dir) else {
         return out;
     };
     for e in rd.flatten() {
         let p = e.path();
         if p.is_dir() {
+            // release.json describing a prepared install
+            let mut described = false;
             let meta = p.join("release.json");
             if meta.exists() {
                 if let Ok(txt) = std::fs::read_to_string(&meta) {
@@ -272,48 +306,52 @@ pub fn scan_releases(dir: &Path) -> Vec<LocalRelease> {
                                 path,
                                 kind,
                             });
-                            continue;
+                            described = true;
                         }
                     }
                 }
             }
-            if let Some(exe) = find_exe(&p) {
-                let version = p
-                    .file_name()
-                    .map(|x| x.to_string_lossy().into_owned())
+            if !described {
+                if let Some(exe) = find_exe(&p) {
+                    let version = p
+                        .file_name()
+                        .map(|x| x.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    seen.insert(exe.clone());
+                    out.push(LocalRelease {
+                        version: version.clone(),
+                        name: version,
+                        path: exe,
+                        kind: ReleaseKind::Portable,
+                    });
+                }
+                // zips kept directly in this folder
+                let sub: Vec<std::fs::DirEntry> = std::fs::read_dir(&p)
+                    .map(|s| s.flatten().collect())
                     .unwrap_or_default();
-                out.push(LocalRelease {
-                    version: version.clone(),
-                    name: version,
-                    path: exe,
-                    kind: ReleaseKind::Portable,
-                });
+                for f in &sub {
+                    push_release_file(&mut out, &mut seen, &f.path());
+                }
+            }
+            // one level deeper (releases\downloads\<tag>\) — subfolder files only
+            let sub: Vec<std::fs::DirEntry> = std::fs::read_dir(&p)
+                .map(|s| s.flatten().collect())
+                .unwrap_or_default();
+            for f in &sub {
+                let p2 = f.path();
+                if p2.is_dir() {
+                    if let Ok(deep) = std::fs::read_dir(&p2) {
+                        for g in deep.flatten() {
+                            if g.path().is_file() {
+                                push_release_file(&mut out, &mut seen, &g.path());
+                            }
+                        }
+                    }
+                }
             }
             continue;
         }
-
-        let ext = p
-            .extension()
-            .map(|e| e.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        if ext != "exe" && ext != "zip" {
-            continue;
-        }
-        let stem = p
-            .file_stem()
-            .map(|x| x.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let version = version_from_stem(&stem);
-        let version = if version.is_empty() { stem } else { version };
-        out.push(LocalRelease {
-            version,
-            name: p
-                .file_name()
-                .map(|x| x.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            path: p.clone(),
-            kind: kind_from_path(&p),
-        });
+        push_release_file(&mut out, &mut seen, &p);
     }
     out.sort_by(|a, b| cmp_versions(&a.version, &b.version).reverse());
     out
@@ -344,8 +382,174 @@ pub enum InstallAction {
 }
 
 fn spawn(path: &Path) -> Result<(), String> {
-    Command::new(path).spawn().map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::http::quiet(Command::new(path))
+        .spawn()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(())
+}
+
+// ------------------------------------------------------------ self-update
+//
+// The exe lives at ONE fixed path for the whole lifetime of an install.
+// Updates replace that exact file in place, so the desktop shortcut, the
+// taskbar pin and every menu entry keep pointing at the same path — and
+// therefore always open the newest version. Nothing versioned is created
+// next to the app; the downloaded release zip stays in the releases folder
+// and nothing else of the old version survives.
+
+/// Fixed exe name of the app.
+pub const EXE_NAME: &str = "dbtb-mod-loader.exe";
+
+/// Escape a value for use inside a PowerShell single-quoted string.
+fn ps_q(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+/// The exe currently running, its folder and the staging path for an update.
+fn exe_paths() -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .ok_or("the exe has no parent folder")?;
+    let new = dir.join(format!("{EXE_NAME}.new"));
+    Ok((exe, dir, new))
+}
+
+/// Pull the app exe (a single self-contained file) out of a downloaded
+/// portable release zip.
+fn exe_from_zip(zip_path: &Path) -> Result<Vec<u8>, String> {
+    let raw = std::fs::read(zip_path).map_err(|e| e.to_string())?;
+    let entries = crate::ziprd::read_zip(&raw)?;
+    let entries = crate::ziprd::strip_top_folder(entries);
+    let mut exes: Vec<&crate::ziprd::ZipEntry> = entries
+        .iter()
+        .filter(|e| {
+            let l = e.name.to_lowercase();
+            l.ends_with(".exe") && !l.contains("unins") && !l.contains("setup")
+        })
+        .collect();
+    if exes.is_empty() {
+        exes = entries
+            .iter()
+            .filter(|e| e.name.to_lowercase().ends_with(".exe"))
+            .collect();
+    }
+    let exe = exes
+        .iter()
+        .find(|e| e.name.to_lowercase().contains("dbtb"))
+        .or_else(|| exes.first())
+        .ok_or("the release zip contains no app exe")?;
+    if exe.data.len() < 2 || &exe.data[..2] != b"MZ" {
+        return Err("the exe inside the release zip is not a Windows program".into());
+    }
+    Ok(exe.data.clone())
+}
+
+/// Spawn the hidden swapper: it waits for this process to exit, replaces the
+/// exe at its fixed path with the staged new version, removes the old file,
+/// refreshes the desktop shortcut (same fixed target — shortcut and taskbar
+/// pin stay valid) and starts the new version. This process can exit right
+/// after the swapper has been started.
+fn spawn_swapper() -> Result<(), String> {
+    let (exe, dir, new) = exe_paths()?;
+    let pid = std::process::id();
+    let exe_s = exe.to_string_lossy().into_owned();
+    let dir_s = dir.to_string_lossy().into_owned();
+    let old_name = format!("{EXE_NAME}.old");
+    let script = format!(
+        "$ErrorActionPreference = 'SilentlyContinue'\n\
+         $p = {pid}\n\
+         for ($i = 0; $i -lt 160; $i++) {{\n\
+         \x20 if (-not (Get-Process -Id $p -ErrorAction SilentlyContinue)) {{ break }}\n\
+         \x20 Start-Sleep -Milliseconds 250\n\
+         }}\n\
+         $exe = '{exe}'\n\
+         $new = '{new}'\n\
+         $old = '{old}'\n\
+         for ($i = 0; $i -lt 40; $i++) {{\n\
+         \x20 if (Test-Path -LiteralPath $old) {{ Remove-Item -Force -LiteralPath $old }}\n\
+         \x20 if (-not (Test-Path -LiteralPath $old)) {{ break }}\n\
+         \x20 Start-Sleep -Milliseconds 250\n\
+         }}\n\
+         for ($i = 0; $i -lt 40; $i++) {{\n\
+         \x20 if (Test-Path -LiteralPath $new) {{\n\
+         \x20   if (Test-Path -LiteralPath $exe) {{ Rename-Item -Force -LiteralPath $exe -NewName $old }}\n\
+         \x20   Move-Item -Force -LiteralPath $new -Destination $exe\n\
+         \x20 }}\n\
+         \x20 if ((Test-Path -LiteralPath $exe) -and -not (Test-Path -LiteralPath $new)) {{ break }}\n\
+         \x20 Start-Sleep -Milliseconds 500\n\
+         }}\n\
+         Remove-Item -Force -LiteralPath $old\n\
+         Start-Process -FilePath $exe -WorkingDirectory '{dir}'\n\
+         $ws = New-Object -ComObject WScript.Shell\n\
+         $lnk = $ws.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) '{lnk}'))\n\
+         $lnk.TargetPath = $exe\n\
+         $lnk.WorkingDirectory = '{dir}'\n\
+         $lnk.IconLocation = ($exe + ',0')\n\
+         $lnk.Save()\n",
+        pid = pid,
+        exe = ps_q(&exe_s),
+        new = ps_q(&new.to_string_lossy()),
+        old = ps_q(&old_name),
+        dir = ps_q(&dir_s),
+        lnk = ps_q(&format!("{SHORTCUT_NAME}.lnk")),
+    );
+    crate::http::quiet(Command::new("powershell"))
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .spawn()
+        .map_err(|e| format!("could not start the update helper: {e}"))?;
+    Ok(())
+}
+
+/// Install an update from a downloaded portable zip: stage the new exe next
+/// to the running one (`<exe>.new`), start the hidden swapper and tell the
+/// caller to exit. The zip itself stays where it is (the releases folder).
+pub fn install_portable_update(zip_path: &Path) -> Result<InstallAction, String> {
+    let (_exe, _dir, new) = exe_paths()?;
+    let bytes = exe_from_zip(zip_path)?;
+    std::fs::write(&new, &bytes).map_err(|e| format!("{}: {e}", new.display()))?;
+    spawn_swapper()?;
+    Ok(InstallAction::AppLaunched)
+}
+
+/// Remove leftovers of finished updates and of the old versioned install
+/// layout: a staged `<exe>.new` / `<exe>.old` next to the exe and extracted
+/// release folders under `releases\` (the release zips are kept). Called once
+/// at startup; failures are ignored — cleaning up must never block the app.
+pub fn cleanup_stale_update_files() {
+    let Ok((exe, dir, new)) = exe_paths() else { return };
+    let old = dir.join(format!("{EXE_NAME}.old"));
+    let _ = std::fs::remove_file(&new);
+    let _ = std::fs::remove_file(&old);
+    let exe_dir = exe.parent().map(|p| p.to_path_buf());
+    let rd = match std::fs::read_dir(releases_dir()) {
+        Ok(rd) => rd,
+        Err(_) => return,
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        // never touch the folder the running exe lives in
+        if exe_dir.as_ref().map(|d| d == &p).unwrap_or(false) {
+            continue;
+        }
+        let has_app = std::fs::read_dir(&p)
+            .map(|rd| {
+                rd.flatten().any(|f| {
+                    f.path()
+                        .extension()
+                        .map(|x| x.to_string_lossy().to_lowercase() == "exe")
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        if has_app {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
 }
 
 /// Launch a locally downloaded release. The caller should exit the app on
@@ -395,18 +599,19 @@ fn write_release_json(
 }
 
 /// Download the preferred asset of a GitHub release and install it. Installer
-/// exes are started; portable zips are extracted into `releases/<version>/`
-/// and the new app is launched.
+/// exes are started (they manage their own fixed install location); portable
+/// zips update the running app in place — the new exe replaces the current
+/// one at the same fixed path and the app restarts into the new version.
 pub fn download_and_install(info: &ReleaseInfo) -> Result<InstallAction, String> {
     let asset = info.preferred_asset().ok_or("this release has no installer or portable zip")?;
     let dir = releases_dir();
+    // the downloaded release zip is kept in releases\downloads\<tag>\
     let dl = dir.join("downloads").join(&info.tag);
     let dest = dl.join(&asset.name);
     http::download(&asset.url, &dest, 600)?;
     if dest.extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref() == Some("exe") {
-        let rel = dir.join(&info.tag);
         write_release_json(
-            &rel,
+            &dir.join(&info.tag),
             &info.version(),
             &info.name,
             &format!("../downloads/{}/{}", info.tag, asset.name),
@@ -415,39 +620,36 @@ pub fn download_and_install(info: &ReleaseInfo) -> Result<InstallAction, String>
         spawn(&dest)?;
         Ok(InstallAction::InstallerStarted)
     } else {
-        let dest_dir = dir.join(&info.version());
-        extract_zip(&dest, &dest_dir)?;
-        write_release_json(
-            &dest_dir,
-            &info.version(),
-            &info.name,
-            "dbtb-mod-loader.exe",
-            "portable",
-        )?;
-        let exe = find_exe(&dest_dir).ok_or_else(|| format!("no exe in {}", dest_dir.display()))?;
-        spawn(&exe)?;
-        Ok(InstallAction::AppLaunched)
+        install_portable_update(&dest)
     }
 }
 
 // ---------------------------------------------------------- desktop shortcut
 
-/// Create a Desktop shortcut to the current app (Windows only).
+/// File name (without extension) of the desktop shortcut. The shortcut
+/// targets the exe at its one fixed path, so it survives every update.
+pub const SHORTCUT_NAME: &str = "DBTB Mod Loader";
+
+/// Create or refresh the Desktop shortcut so it points at the CURRENT exe
+/// path (Windows only). The path never changes across updates, so this runs
+/// once per install/update and the shortcut keeps working forever.
 pub fn create_desktop_shortcut() -> Result<String, String> {
     #[cfg(windows)]
     {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let dir = exe.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let (exe, dir, _new) = exe_paths()?;
+        let exe_s = exe.to_string_lossy().into_owned();
+        let dir_s = dir.to_string_lossy().into_owned();
         let script = format!(
             "$ws = New-Object -ComObject WScript.Shell; \
-             $lnk = $ws.CreateShortcut([IO.Path]::Combine([Environment]::GetFolderPath('Desktop'), 'DBTB Mod Loader.lnk')); \
-             $lnk.TargetPath = '{}'; $lnk.WorkingDirectory = '{}'; $lnk.IconLocation = '{},0'; $lnk.Save()",
-            exe.display(),
-            dir,
-            exe.display()
+             $lnk = $ws.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) '{lnk}')); \
+             $lnk.TargetPath = '{exe}'; $lnk.WorkingDirectory = '{dir}'; \
+             $lnk.IconLocation = ($exe + ',0'); $lnk.Save()",
+            lnk = ps_q(&format!("{SHORTCUT_NAME}.lnk")),
+            exe = ps_q(&exe_s),
+            dir = ps_q(&dir_s),
         );
-        let out = Command::new("powershell")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        let out = crate::http::quiet(Command::new("powershell"))
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
             .output()
             .map_err(|e| format!("PowerShell: {e}"))?;
         if !out.status.success() {
@@ -456,7 +658,10 @@ pub fn create_desktop_shortcut() -> Result<String, String> {
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
-        Ok("Desktop shortcut created".into())
+        Ok(format!(
+            "Desktop shortcut created — it points at {} and opens the newest version after every update",
+            exe.display()
+        ))
     }
     #[cfg(not(windows))]
     {

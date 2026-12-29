@@ -43,6 +43,12 @@ pub enum JobMsg {
     InstallResult(InstallAction, String),
     /// terminal command output
     TerminalOut(String),
+    /// an installed GameBanana mod has a newer file on the site
+    /// (mod name, remote version or date)
+    GbUpdate(String, String),
+    /// a mod imported from a website zip was matched to its GameBanana page
+    /// (mod name, GameBanana mod id)
+    GbLink(String, u64),
     /// log then quit (used when the new app version takes over)
     Exit(String),
 }
@@ -256,8 +262,24 @@ pub struct App {
     /// background GameBanana thumbnail fetches: (url, bytes)
     pub img_rx: Receiver<(String, Option<Vec<u8>>)>,
     img_tx: Sender<(String, Option<Vec<u8>>)>,
+    /// background splash/screenshot decode results (never decoded on the UI
+    /// thread — a slow disk or a huge image must never freeze the mod list)
+    tex_rx: Receiver<TexResult>,
+    tex_tx: Sender<TexResult>,
+    /// mod names with a splash decode in flight
+    splash_pending: HashSet<String>,
+    /// screenshot paths with a decode in flight
+    shot_pending: HashSet<String>,
+    /// "key:sig" pairs that failed to decode once (no retry storm)
+    tex_failed: HashSet<String>,
     /// the OS pixels-per-point, captured before any UI-scale zoom is applied
     base_ppp: Option<f32>,
+}
+
+/// A texture decode that finished on a background thread.
+enum TexResult {
+    Splash { key: String, sig: String, img: Option<egui::ColorImage> },
+    Shot { key: String, sig: String, img: Option<egui::ColorImage> },
 }
 
 impl App {
@@ -421,6 +443,8 @@ impl App {
         }
         self.g.textures.remove(name);
         self.g.gb.updates.remove(name);
+        self.splash_pending.remove(name);
+        self.tex_failed.retain(|k| !k.starts_with(&format!("{name}:")));
         self.g.confirm_remove = None;
         self.log(format!("removed mod '{name}'"));
         self.sync_state();
@@ -494,6 +518,102 @@ impl App {
             }
             Err(_) => {
                 let _ = tx.send((u, None));
+            }
+        });
+    }
+
+    /// Background check: does any installed GameBanana mod have a newer file
+    /// on the site? Runs on a free thread (the busy flag stays free for user
+    /// actions); results arrive as messages. Mods imported from a website zip
+    /// carry no page id — they are matched by their exact mod name against
+    /// the community list and linked, so they get update checks too.
+    fn spawn_gb_update_checks(&self) {
+        let mut linked: Vec<(String, u64, String, String, String)> = Vec::new();
+        let mut unnamed: Vec<String> = Vec::new();
+        for m in &self.g.st.mods {
+            match m
+                .manifest
+                .get("gb_id")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+            {
+                Some(id) => linked.push((
+                    m.name.clone(),
+                    id,
+                    m.manifest.get("gb_version").cloned().unwrap_or_default(),
+                    m.manifest.get("gb_updated").cloned().unwrap_or_default(),
+                    m.manifest.get("gb_file_id").cloned().unwrap_or_default(),
+                )),
+                None => unnamed.push(m.name.clone()),
+            }
+        }
+        // stay polite to the site even with a huge library
+        if linked.len() > 25 {
+            linked.truncate(25);
+        }
+        if linked.len() + unnamed.len() > 25 {
+            unnamed.clear();
+        }
+        if linked.is_empty() && unnamed.is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if !unnamed.is_empty() {
+                // exact-name match against the community list (up to 5 pages)
+                let mut by_name: BTreeMap<String, u64> = BTreeMap::new();
+                let mut dup: HashSet<String> = HashSet::new();
+                for page in 1..=5u32 {
+                    match gamebanana::list(page) {
+                        Ok(p) => {
+                            for r in &p.mods {
+                                let k = r.name.to_lowercase();
+                                if by_name.insert(k.clone(), r.id).is_some() {
+                                    dup.insert(k);
+                                }
+                            }
+                            if (p.page as u64) * gamebanana::PER_PAGE as u64 >= p.total {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for n in unnamed {
+                    let k = n.to_lowercase();
+                    if dup.contains(&k) {
+                        continue; // ambiguous — never guess
+                    }
+                    if let Some(id) = by_name.get(&k) {
+                        let _ = tx.send(JobMsg::GbLink(n.clone(), *id));
+                        // check the freshly linked page right away; without
+                        // stored file metadata this flags the newest file so
+                        // one click brings the copy up to date
+                        if let Ok(d) = gamebanana::detail(*id) {
+                            if gamebanana::detail_has_update("", "", "", &d) {
+                                let label = if d.base.version.is_empty() {
+                                    d.base.updated_date.clone()
+                                } else {
+                                    format!("v{}", d.base.version)
+                                };
+                                let _ = tx.send(JobMsg::GbUpdate(n.clone(), label));
+                            }
+                        }
+                        http::pause(std::time::Duration::from_millis(150));
+                    }
+                }
+            }
+            for (name, id, ver, upd, fid) in linked {
+                if let Ok(d) = gamebanana::detail(id) {
+                    if gamebanana::detail_has_update(&ver, &upd, &fid, &d) {
+                        let label = if d.base.version.is_empty() {
+                            d.base.updated_date.clone()
+                        } else {
+                            format!("v{}", d.base.version)
+                        };
+                        let _ = tx.send(JobMsg::GbUpdate(name, label));
+                    }
+                }
+                http::pause(std::time::Duration::from_millis(150));
             }
         });
     }
@@ -679,10 +799,11 @@ fn run_job(job: Job, tx: &Sender<JobMsg>) -> Result<(), String> {
         Job::GbDownload { id, mut st, page } => {
             let _ = tx.send(JobMsg::Progress(10, "reading mod page…".into()));
             let detail = gamebanana::detail(id)?;
-            let file = detail
-                .files
-                .first()
-                .ok_or("this mod has no downloadable file on GameBanana")?;
+            // always fetch the LATEST file on the page (newest upload = the
+            // highest version), never just the first entry
+            let file = gamebanana::best_file(&detail)
+                .ok_or("this mod has no downloadable file on GameBanana")?
+                .clone();
             let ext = std::path::Path::new(&file.name)
                 .extension()
                 .map(|e| e.to_string_lossy().into_owned())
@@ -809,16 +930,35 @@ fn color_image(img: image::DynamicImage) -> egui::ColorImage {
     egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.into_raw().as_slice())
 }
 
-fn load_splash_texture(ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
-    let bytes = std::fs::read(path).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?.thumbnail(320, 180);
-    Some(ctx.load_texture("mod_splash", color_image(img), egui::TextureOptions::default()))
+/// Decode a mod splash on a background thread and send back a ColorImage.
+/// Decoding on the UI thread froze the whole window for large images —
+/// exactly when clicks stopped working.
+fn decode_splash_async(
+    tx: &Sender<TexResult>,
+    key: String,
+    path: PathBuf,
+    sig: String,
+) {
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let img = std::fs::read(&path)
+            .ok()
+            .and_then(|b| image::load_from_memory(&b).ok())
+            .map(|img| color_image(img.thumbnail(320, 180)));
+        let _ = tx.send(TexResult::Splash { key, sig, img });
+    });
 }
 
-fn load_shot_texture(ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
-    let bytes = std::fs::read(path).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?.thumbnail(240, 160);
-    Some(ctx.load_texture("mod_screenshot", color_image(img), egui::TextureOptions::default()))
+/// Same as [`decode_splash_async`] for a screenshot thumbnail.
+fn decode_shot_async(tx: &Sender<TexResult>, key: String, path: PathBuf, sig: String) {
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let img = std::fs::read(&path)
+            .ok()
+            .and_then(|b| image::load_from_memory(&b).ok())
+            .map(|img| color_image(img.thumbnail(240, 160)));
+        let _ = tx.send(TexResult::Shot { key, sig, img });
+    });
 }
 
 fn texture_from_bytes(ctx: &egui::Context, key: &str, bytes: &[u8]) -> Option<egui::TextureHandle> {
@@ -837,6 +977,9 @@ fn load_icon() -> Option<egui::IconData> {
 // ------------------------------------------------------------------ eframe
 
 pub fn run_gui(game_dir_arg: Option<PathBuf>) -> Result<(), String> {
+    // remove leftovers of finished updates (staged exe copies, extracted
+    // release folders) — only the release zips stay in the releases folder
+    updates::cleanup_stale_update_files();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
         .with_inner_size([1200.0, 780.0])
@@ -854,6 +997,7 @@ pub fn run_gui(game_dir_arg: Option<PathBuf>) -> Result<(), String> {
         Box::new(move |cc| {
             let (tx, rx) = mpsc::channel();
             let (img_tx, img_rx) = mpsc::channel();
+            let (tex_tx, tex_rx) = mpsc::channel();
             let settings = load_settings();
             let mut app = App {
                 g: GuiState {
@@ -917,6 +1061,11 @@ pub fn run_gui(game_dir_arg: Option<PathBuf>) -> Result<(), String> {
                 tx,
                 img_tx,
                 img_rx,
+                tex_tx,
+                tex_rx,
+                splash_pending: HashSet::new(),
+                shot_pending: HashSet::new(),
+                tex_failed: HashSet::new(),
                 base_ppp: None,
             };
             let _ = cc.egui_ctx;
@@ -966,7 +1115,50 @@ impl eframe::App for App {
                 }
             }
         }
+        // drain background splash/screenshot decodes
+        let mut decoded = false;
+        while let Ok(res) = self.tex_rx.try_recv() {
+            decoded = true;
+            match res {
+                TexResult::Splash { key, sig, img } => {
+                    self.splash_pending.remove(&key);
+                    match img {
+                        Some(img) => {
+                            let tex = ctx.load_texture(
+                                format!("splash_{key}"),
+                                img,
+                                egui::TextureOptions::default(),
+                            );
+                            self.g.textures.insert(key, (sig, tex));
+                        }
+                        None => {
+                            // remember the failure so it is not retried every frame
+                            self.tex_failed.insert(format!("{key}:{sig}"));
+                        }
+                    }
+                }
+                TexResult::Shot { key, sig, img } => {
+                    self.shot_pending.remove(&key);
+                    match img {
+                        Some(img) => {
+                            let tex = ctx.load_texture(
+                                format!("shot_{key}"),
+                                img,
+                                egui::TextureOptions::default(),
+                            );
+                            self.g.shot_textures.insert(key, (sig, tex));
+                        }
+                        None => {
+                            self.tex_failed.insert(format!("{key}:{sig}"));
+                        }
+                    }
+                }
+            }
+        }
         self.ensure_textures(ctx);
+        if decoded || !self.splash_pending.is_empty() || !self.shot_pending.is_empty() {
+            ctx.request_repaint();
+        }
         if self.g.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
@@ -1002,6 +1194,22 @@ impl App {
                 self.log(s);
             }
             JobMsg::State(st) => {
+                // drop update badges whose version now matches the freshly
+                // stored state (an update brought the mod to that version)
+                let mut stale: Vec<String> = Vec::new();
+                for (name, label) in &self.g.gb.updates {
+                    if let Some(m) = st.mods.iter().find(|m| &m.name == name) {
+                        let lv = label.trim_start_matches('v').trim();
+                        let gv = m.manifest.get("gb_version").map(|s| s.trim()).unwrap_or("");
+                        let gu = m.manifest.get("gb_updated").map(|s| s.trim()).unwrap_or("");
+                        if (!gv.is_empty() && lv == gv) || (!gu.is_empty() && lv == gu) {
+                            stale.push(name.clone());
+                        }
+                    }
+                }
+                for s in stale {
+                    self.g.gb.updates.remove(&s);
+                }
                 if let Some(i) = self.g.sel_mod.clone() {
                     if !st.mods.iter().any(|m| m.name == i) {
                         self.g.sel_mod = None;
@@ -1018,10 +1226,13 @@ impl App {
                 self.log(s);
                 self.refresh_compat();
                 // community update check for installed GameBanana mods
-                if self.g.gb.list.is_empty()
-                    && self.g.st.mods.iter().any(|m| m.manifest.contains_key("gb_id"))
-                {
-                    self.start_job(Job::GbList(1));
+                if self.g.st.mods.iter().any(|m| m.manifest.contains_key("gb_id")) {
+                    if self.g.gb.list.is_empty() {
+                        self.start_job(Job::GbList(1));
+                    }
+                    // per-mod background check against each mod's own page —
+                    // works even for mods that are not on page 1
+                    self.spawn_gb_update_checks();
                 }
             }
             JobMsg::Done(s) => {
@@ -1060,8 +1271,10 @@ impl App {
                     self.g.gb.selected = None;
                     self.g.gb.detail = None;
                 }
-                // installed mods with a newer GameBanana version
-                let mut updates = BTreeMap::new();
+                // installed mods with a newer GameBanana version — MERGED
+                // into the existing map so results of the per-mod background
+                // check (which may cover mods far beyond this page) survive
+                // a list refresh
                 for r in &self.g.gb.list {
                     let id = r.id.to_string();
                     if let Some(installed) = self
@@ -1074,11 +1287,10 @@ impl App {
                         let iv = installed.manifest.get("gb_version").cloned().unwrap_or_default();
                         let iu = installed.manifest.get("gb_updated").cloned().unwrap_or_default();
                         if gamebanana::has_update(&iv, &iu, r) {
-                            updates.insert(installed.name.clone(), r.version.clone());
+                            self.g.gb.updates.insert(installed.name.clone(), r.version.clone());
                         }
                     }
                 }
-                self.g.gb.updates = updates;
                 if !self.g.gb.updates.is_empty() {
                     let names: Vec<String> = self.g.gb.updates.keys().cloned().collect();
                     self.log(format!("GameBanana updates available: {}", names.join(", ")));
@@ -1122,6 +1334,23 @@ impl App {
                 self.g.status = "ready".into();
                 for l in out.lines() {
                     self.log(l.to_string());
+                }
+            }
+            JobMsg::GbUpdate(name, label) => {
+                // from the free-running per-mod check thread — the busy flag
+                // is not touched so the user can keep working
+                self.g.gb.updates.insert(name.clone(), label);
+                self.log(format!("GameBanana update available: {name}"));
+            }
+            JobMsg::GbLink(name, id) => {
+                if let Some(m) = self.g.st.mods.iter_mut().find(|m| m.name == name) {
+                    if !m.manifest.contains_key("gb_id") {
+                        m.manifest.insert("gb_id".into(), id.to_string());
+                        self.sync_state();
+                        self.log(format!(
+                            "linked '{name}' to its GameBanana page — updates are detected automatically from now on"
+                        ));
+                    }
                 }
             }
             JobMsg::Exit(s) => {
@@ -1168,7 +1397,7 @@ impl App {
         });
     }
 
-    fn ensure_textures(&mut self, ctx: &egui::Context) {
+    fn ensure_textures(&mut self, _ctx: &egui::Context) {
         let mods = self.g.st.mods.clone();
         for m in &mods {
             let path = self.g.st.mod_dir(&m.name).join("splash.png");
@@ -1180,19 +1409,21 @@ impl App {
                         .get(&m.name)
                         .map(|(s, _)| s != &sig)
                         .unwrap_or(true);
-                    if stale {
-                        if let Some(tex) = load_splash_texture(ctx, &path) {
-                            self.g.textures.insert(m.name.clone(), (sig, tex));
-                        }
+                    let failed = self.tex_failed.contains(&format!("{}:{sig}", m.name));
+                    if stale && !failed && !self.splash_pending.contains(&m.name) {
+                        self.splash_pending.insert(m.name.clone());
+                        decode_splash_async(&self.tex_tx, m.name.clone(), path.clone(), sig);
                     }
                 }
                 None => {
                     self.g.textures.remove(&m.name);
+                    self.splash_pending.remove(&m.name);
                 }
             }
         }
         let names: HashSet<String> = mods.iter().map(|m| m.name.clone()).collect();
         self.g.textures.retain(|k, _| names.contains(k));
+        self.splash_pending.retain(|k| names.contains(k));
         // screenshot textures for the mod open in the details pane
         if let Some(sel) = self.g.sel_mod.clone() {
             let dir = self.g.st.mod_dir(&sel).join("screenshots");
@@ -1214,6 +1445,7 @@ impl App {
             paths.sort();
             let keys: HashSet<String> = paths.iter().map(|p| p.display().to_string()).collect();
             self.g.shot_textures.retain(|k, _| keys.contains(k));
+            self.shot_pending.retain(|k| keys.contains(k));
             for p in paths {
                 let key = p.display().to_string();
                 match file_sig(&p) {
@@ -1224,19 +1456,21 @@ impl App {
                             .get(&key)
                             .map(|(s, _)| s != &sig)
                             .unwrap_or(true);
-                        if stale {
-                            if let Some(tex) = load_shot_texture(ctx, &p) {
-                                self.g.shot_textures.insert(key, (sig, tex));
-                            }
+                        let failed = self.tex_failed.contains(&format!("{key}:{sig}"));
+                        if stale && !failed && !self.shot_pending.contains(&key) {
+                            self.shot_pending.insert(key.clone());
+                            decode_shot_async(&self.tex_tx, key, p.clone(), sig);
                         }
                     }
                     None => {
                         self.g.shot_textures.remove(&key);
+                        self.shot_pending.remove(&key);
                     }
                 }
             }
         } else {
             self.g.shot_textures.clear();
+            self.shot_pending.clear();
         }
     }
 
@@ -3121,6 +3355,9 @@ impl App {
             app.start_job(Job::GbDetail(m.id));
         };
 
+        // A unique id per row: the row's click background gets its own widget
+        // and every row stays clickable for its whole lifetime.
+        ui.push_id(format!("gbrow_{}", m.id), |ui| {
         egui::Frame::none()
             .fill(fill)
             .stroke(stroke)
@@ -3205,7 +3442,7 @@ impl App {
                                     if ui
                                         .small_button("Update")
                                         .on_hover_text(format!(
-                                            "{} installed → {} on GameBanana",
+                                            "{} installed → {} on GameBanana — downloads the latest file and replaces this copy cleanly",
                                             if installed_version.is_empty() {
                                                 "unknown version".to_string()
                                             } else {
@@ -3236,7 +3473,17 @@ impl App {
                         }
                     });
                 });
+                // whole row clickable — clicks on the text or between the
+                // widgets select the mod too, without stealing button clicks
+                let bg = ui.interact_bg(egui::Sense::click());
+                if bg.clicked() {
+                    pick(self);
+                }
+                if bg.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
             });
+        });
         ui.add_space(2.0);
     }
     fn gb_detail_pane(&mut self, ui: &mut egui::Ui) {
@@ -3391,7 +3638,9 @@ impl App {
                         ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(!self.g.busy, egui::Button::new("Install update"))
-                                .on_hover_text("Download the release and install it")
+                                .on_hover_text(
+                                    "Download the release, replace the app in place and restart — the desktop shortcut and taskbar pin keep working",
+                                )
                                 .clicked()
                             {
                                 let info = self.g.update_prompt.take().unwrap();
@@ -3769,7 +4018,9 @@ impl App {
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(!self.g.busy, egui::Button::new("Install update"))
-                            .on_hover_text("Download the release and install it")
+                            .on_hover_text(
+                                "Download the release, replace the app in place and restart — the desktop shortcut and taskbar pin keep working",
+                            )
                             .clicked()
                         {
                             let info = self.g.update_prompt.take().unwrap();

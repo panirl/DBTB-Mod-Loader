@@ -47,7 +47,7 @@ pub fn run(game_dir: &Path, line: &str) -> Result<String, String> {
         return Err("type a command (try: help)".into());
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let out = Command::new(exe)
+    let out = crate::http::quiet(Command::new(exe))
         .arg("--game")
         .arg(game_dir)
         .args(&args)

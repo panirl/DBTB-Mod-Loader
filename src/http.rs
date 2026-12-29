@@ -12,6 +12,26 @@ pub const USER_AGENT: &str = concat!(
     " (+https://github.com/panirl/DBTB-Mod-Loader)"
 );
 
+/// The Windows process creation flag that keeps a spawned console program
+/// (curl.exe, cmd.exe, PowerShell) from opening a visible terminal window.
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Mark a spawned process as fully hidden: the app never shows a terminal
+/// window, no matter which action runs in the background.
+pub fn quiet(mut cmd: Command) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = &mut cmd;
+    }
+    cmd
+}
+
 fn curl() -> Command {
     // Windows has curl.exe since 1803; some Linux distros only ship curl.
     let mut c = Command::new("curl");
@@ -20,7 +40,7 @@ fn curl() -> Command {
     c.arg("--retry").arg("2");
     c.arg("--connect-timeout").arg("15");
     c.arg("-A").arg(USER_AGENT);
-    c
+    quiet(c)
 }
 
 /// GET a URL and return the body. `accept` is added as the Accept header.
@@ -72,11 +92,14 @@ pub fn download(url: &str, dest: &Path, timeout_secs: u64) -> Result<u64, String
 pub fn open_url(url: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
-        Command::new("cmd").args(["/C", "start", "", url]).spawn().map_err(|e| e.to_string())?;
+        quiet(Command::new("cmd"))
+            .args(["/C", "start", "", url])
+            .spawn()
+            .map_err(|e| e.to_string())?;
     }
     #[cfg(not(windows))]
     {
-        Command::new("xdg-open").arg(url).spawn().map_err(|e| e.to_string())?;
+        quiet(Command::new("xdg-open")).arg(url).spawn().map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -85,11 +108,11 @@ pub fn open_url(url: &str) -> Result<(), String> {
 pub fn open_folder(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        Command::new("explorer").arg(path).spawn().map_err(|e| e.to_string())?;
+        quiet(Command::new("explorer")).arg(path).spawn().map_err(|e| e.to_string())?;
     }
     #[cfg(not(windows))]
     {
-        Command::new("xdg-open").arg(path).spawn().map_err(|e| e.to_string())?;
+        quiet(Command::new("xdg-open")).arg(path).spawn().map_err(|e| e.to_string())?;
     }
     Ok(())
 }
