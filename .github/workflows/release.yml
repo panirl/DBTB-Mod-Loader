@@ -1,0 +1,91 @@
+name: build-release
+
+# Builds the Windows release (portable zip + Inno Setup installer) and
+# publishes it to the Releases section. Triggered by pushing a `v*` tag
+# (the app's "Commit release" button does exactly that) or by hand.
+#
+# Only panirl can publish: the job refuses to run for any other actor, so a
+# fork or a random contributor can never ship a release from this repo.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, e.g. 1.1.0 (defaults to Cargo.toml)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # hard gate: releases only ever come from panirl
+    if: github.actor == 'panirl'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release
+        shell: pwsh
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = "${{ github.event.inputs.version }}"
+          if (-not $v) { $v = "${{ github.ref_name }}" -replace '^v','' }
+          if ($v -notmatch '^\d+\.\d+') {
+            $m = Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1
+            $v = $m.Matches[0].Groups[1].Value
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "version = $v"
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $stage = "dist\portable\DBTB Mod Loader"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target\release\dbtb-mod-loader.exe $stage\
+          Copy-Item README.md $stage\
+          Compress-Archive -Path $stage\* -DestinationPath "dist\DBTB-Mod-Loader-$v-portable.zip" -Force
+          Write-Host "wrote dist\DBTB-Mod-Loader-$v-portable.zip"
+
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc /DMyAppVersion=$v installer\dbtb-mod-loader.iss
+          Write-Host "installer written to dist"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', steps.ver.outputs.version) || github.ref_name }}
+          name: DBTB Mod Loader ${{ steps.ver.outputs.version }}
+          body: |
+            Portable zip and Windows installer for DBTB Mod Loader ${{ steps.ver.outputs.version }}.
+
+            - Portable: unzip anywhere and run `dbtb-mod-loader.exe`.
+            - Installer: run the setup exe; it can add a Desktop shortcut.
+          draft: false
+          prerelease: false
+          files: |
+            dist/DBTB-Mod-Loader-*-portable.zip
+            dist/DBTB-Mod-Loader-Setup-*.exe

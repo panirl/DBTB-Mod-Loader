@@ -1,0 +1,10 @@
+/target
+/dist
+/releases
+/downloads
+commit_release.bat
+*.part
+*.newcpk
+*.restoretmp
+*.locktest
+*.tmp

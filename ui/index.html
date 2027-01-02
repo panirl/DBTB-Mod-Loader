@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DBTB Mod Manager</title>
+<style>
+:root { --bg:#10141b; --card:#1a2029; --line:#2a323e; --fg:#e8ecf1; --dim:#8b96a5; --acc:#3d8bfd; --ok:#3fb950; --warn:#d29922; --bad:#f85149; }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, "Segoe UI", sans-serif; }
+main { max-width: 860px; margin: 0 auto; padding: clamp(12px, 3vw, 24px); }
+h1 { font-size: clamp(1.2rem, 4vw, 1.6rem); margin: 0 0 4px; }
+h2 { font-size: 1.05rem; margin: 22px 0 8px; color: var(--dim); text-transform: uppercase; letter-spacing: .06em; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin: 10px 0; }
+.dim { color: var(--dim); }
+.row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.grow { flex: 1 1 160px; }
+button { background: var(--acc); border: 0; color: #fff; border-radius: 8px; padding: 8px 14px; font: inherit; cursor: pointer; }
+button.sec { background: #2c3542; }
+button.warn { background: var(--warn); color: #1a1a1a; }
+button.bad { background: var(--bad); }
+button:disabled { opacity: .5; cursor: default; }
+input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--acc); }
+.mod { display: flex; gap: 10px; align-items: flex-start; border-top: 1px solid var(--line); padding: 10px 0; }
+.mod:first-child { border-top: 0; }
+.mod .name { font-weight: 600; }
+.mod .files { color: var(--dim); font-size: .85rem; margin-top: 2px; }
+.badge { font-size: .75rem; border-radius: 6px; padding: 1px 8px; border: 1px solid var(--line); }
+.badge.on { color: var(--ok); border-color: var(--ok); }
+.badge.off { color: var(--dim); }
+.badge.conf { color: var(--warn); border-color: var(--warn); }
+table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); word-break: break-all; }
+th { color: var(--dim); font-weight: 600; }
+.scroll { overflow-x: auto; }
+.msg { padding: 8px 12px; border-radius: 8px; margin: 8px 0; display: none; }
+.msg.ok { background: #1a3a26; color: var(--ok); display: block; }
+.msg.bad { background: #3d1d20; color: var(--bad); display: block; }
+label.upl { display: inline-block; background:#2c3542; border-radius:8px; padding:8px 14px; cursor:pointer; }
+label.upl input { display:none; }
+details summary { cursor: pointer; color: var(--dim); }
+@media (max-width: 640px) { .mod { flex-wrap: wrap; } }
+</style>
+</head>
+<body>
+<main>
+<h1>Dragon Ball: The Breakers — Mod Manager</h1>
+<div class="dim" id="subtitle">local manager for data42.cpk</div>
+
+<div id="msg" class="msg"></div>
+
+<h2>Archive</h2>
+<div class="card" id="arch">loading…</div>
+
+<h2>Mods</h2>
+<div class="card" id="mods">loading…</div>
+<div class="row">
+  <label class="upl">Import mod (.zip)<input type="file" id="zipfile" accept=".zip"></label>
+  <button class="sec" id="btnBackup">Backup data42</button>
+  <button class="sec" id="btnRestore">Restore vanilla</button>
+</div>
+
+<h2>Conflicts</h2>
+<div class="card" id="conflicts">…</div>
+
+<h2>Draft</h2>
+<div class="card" id="draft">…</div>
+<div class="row">
+  <button id="btnSave" class="warn">Save changes (game must be closed)</button>
+</div>
+
+<h2>Browse data42</h2>
+<div class="card scroll" id="browse">…</div>
+<details><summary>How merging works</summary>
+<div class="dim" style="margin-top:8px">
+Enabled mods are merged into one joint CPK and written into data42.cpk when you hit <b>Save changes</b>.
+Conflicting files are resolved by blanket priority (higher wins) unless you set a per-file winner in the
+Conflicts section. A vanilla backup is written once, automatically, before the first save. The manager
+keeps its state in <code>bin\modmanager\</code>; the game and the old DLL loader are not involved.
+</div></details>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let STATE = null;
+
+function msg(text, bad) {
+  const el = $('msg');
+  el.className = 'msg ' + (bad ? 'bad' : 'ok');
+  el.textContent = text;
+  if (!bad) setTimeout(() => { el.className = 'msg'; }, 6000);
+}
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  return r.json();
+}
+
+function fmt(n) { return n.toLocaleString('en-US'); }
+
+function render() {
+  const a = STATE.data42;
+  $('arch').innerHTML = !a.exists
+    ? `<span style="color:var(--bad)">data42.cpk not found — run with <code>--game "…\\DRAGON BALL THE BREAKERS"</code></span>`
+    : `<div class="row"><span class="grow">${a.path}</span>
+       <span class="badge">${fmt(a.size)} bytes</span>
+       <span class="badge ${a.size === a.vanilla_size ? '' : 'on'}">${a.size === a.vanilla_size ? 'vanilla size' : 'modified'}</span>
+       <span class="badge ${STATE.backed_up ? 'on' : 'off'}">${STATE.backed_up ? 'backed up' : 'no backup'}</span>
+       ${a.locked ? '<span class="badge conf">game running</span>' : ''}</div>`;
+
+  $('mods').innerHTML = STATE.mods.length === 0
+    ? '<span class="dim">No mods yet — import a mod zip below.</span>'
+    : STATE.mods.slice().sort((x, y) => x.priority - y.priority).map(m => `
+      <div class="mod">
+        <input type="checkbox" ${m.enabled ? 'checked' : ''} onchange="setEnabled('${esc(m.name)}', this.checked)">
+        <div class="grow">
+          <div class="name">${esc(m.name)} <span class="badge ${m.enabled ? 'on' : 'off'}">${m.enabled ? 'enabled' : 'disabled'}</span>
+            ${m.files.some(f => (STATE.conflicts[f] || []).length > 1) ? '<span class="badge conf">conflicts</span>' : ''}</div>
+          <div class="files">${m.files.length} file(s) · priority ${m.priority} · ${esc(m.cpk)}</div>
+          <details><summary>file list</summary><div class="files">${m.files.map(esc).join('<br>')}</div></details>
+        </div>
+        <button class="sec" onclick="prio('${esc(m.name)}', 1)">+</button>
+        <button class="sec" onclick="prio('${esc(m.name)}', -1)">−</button>
+      </div>`).join('');
+
+  const keys = Object.keys(STATE.conflicts || {});
+  $('conflicts').innerHTML = keys.length === 0
+    ? '<span class="dim">No conflicts among enabled mods.</span>'
+    : keys.map(k => `
+      <div class="mod"><div class="grow">
+        <div class="name">${esc(k)}</div>
+        <div class="row">${STATE.conflicts[k].map(m =>
+          `<label class="row"><input type="radio" name="pf_${esc(k)}" value="${esc(m)}"
+            ${STATE.per_file[k] === m ? 'checked' : ''} onchange="setPF('${esc(k)}','${esc(m)}')">${esc(m)}</label>`).join('')}
+          <button class="sec" onclick="clearPF('${esc(k)}')">auto</button>
+        </div>
+      </div></div>`).join('');
+
+  const d = STATE.draft;
+  $('draft').innerHTML = `Result after save: <b>${fmt(d.entries)}</b> entries
+     · <span style="color:var(--ok)">+${d.added} added</span>
+     · <span style="color:var(--warn)">~${d.replaced} replaced</span>
+     · <span style="color:var(--bad)">−${d.removed} removed</span>
+     ${d.warnings.length ? '<br><span class="dim">' + d.warnings.map(esc).join('<br>') + '</span>' : ''}`;
+}
+
+function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
+
+async function refresh() {
+  STATE = await api('/api/state');
+  render();
+  loadBrowse();
+}
+
+async function setEnabled(name, on) {
+  const r = await api('/api/set', { method: 'POST', body: `${encodeURIComponent(name)}=${on ? 'on' : 'off'}` });
+  r.ok ? msg(`${name} ${on ? 'enabled' : 'disabled'}`) : msg(r.error, true);
+  refresh();
+}
+
+async function prio(name, delta) {
+  await api('/api/priority', { method: 'POST', body: `mode=blanket&mod=${encodeURIComponent(name)}&delta=${delta}` });
+  refresh();
+}
+
+async function setPF(file, winner) {
+  await api('/api/priority', { method: 'POST', body: `mode=file&file=${encodeURIComponent(file)}&winner=${encodeURIComponent(winner)}` });
+  refresh();
+}
+async function clearPF(file) {
+  const others = STATE.conflicts[file] || [];
+  const keep = others.find(m => !STATE.per_file[file] || STATE.per_file[file] !== m) || others[0];
+  await api('/api/priority', { method: 'POST', body: `mode=file&file=${encodeURIComponent(file)}&winner=${encodeURIComponent(keep)}` });
+  refresh();
+}
+
+$('zipfile').addEventListener('change', async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const buf = await f.arrayBuffer();
+  const r = await fetch('/api/import', { method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: buf })
+    .then(x => x.json());
+  r.ok ? msg(`imported mod: ${r.mod}`) : msg(r.error, true);
+  e.target.value = '';
+  refresh();
+});
+
+$('btnBackup').onclick = async () => { const r = await api('/api/backup', { method: 'POST' }); r.ok ? msg(r.msg) : msg(r.error, true); refresh(); };
+$('btnRestore').onclick = async () => {
+  if (!confirm('Restore vanilla data42.cpk from backup? All merged mods will be removed.')) return;
+  const r = await api('/api/restore', { method: 'POST' });
+  r.ok ? msg(r.msg) : msg(r.error, true);
+  refresh();
+};
+
+$('btnSave').onclick = async () => {
+  if (STATE.data42.locked) { msg('The game appears to be running — close it first.', true); return; }
+  if (!STATE.backed_up && !confirm('No backup exists yet.\nCreate a backup of data42.cpk before saving? (Cancel = save anyway)')) {
+    const r = await api('/api/save', { method: 'POST' });
+    r.ok ? msg(r.msg) : msg(r.error, true);
+    refresh();
+    return;
+  }
+  if (!STATE.backed_up) { await api('/api/backup', { method: 'POST' }); }
+  const r = await api('/api/save', { method: 'POST' });
+  r.ok ? msg(r.msg) : msg(r.error, true);
+  refresh();
+};
+
+async function loadBrowse() {
+  $('browse').innerHTML = '<span class="dim">loading…</span>';
+  const st = await api('/api/state');
+  if (!st.data42.exists) { $('browse').textContent = 'no data42'; return; }
+  const entries = await fetch('/api/browse').then(r => r.json()).catch(() => null);
+  if (!entries || !entries.ok) {
+    $('browse').innerHTML = '<span class="dim">browse API unavailable in this build</span>';
+    return;
+  }
+  $('browse').innerHTML = `<table><tr><th>Resolved name</th><th>Size</th><th></th></tr>` +
+    entries.entries.map(e => `<tr><td>${esc(e.name)}${e.status !== 'plain' ? ` <span class="badge off">${e.status}</span>` : ''}</td>
+      <td>${fmt(e.size)}</td>
+      <td><button class="sec" onclick="window.open('/api/entry?name=${encodeURIComponent(e.raw)}')">open</button></td></tr>`).join('') +
+    `</table>`;
+}
+
+refresh();
+</script>
+</body>
+</html>
