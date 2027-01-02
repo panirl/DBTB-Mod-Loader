@@ -788,9 +788,14 @@ fn run_job(job: Job, tx: &Sender<JobMsg>) -> Result<(), String> {
                 InstallAction::InstallerStarted => {
                     let _ = tx.send(JobMsg::InstallResult(
                         action,
-                        format!("{name} downloaded — the installer has been started"),
+                        format!(
+                            "{name} downloaded — the installer closes this app, installs {} and starts it",
+                            info.version()
+                        ),
                     ));
-                    let _ = tx.send(JobMsg::Done("installer started".into()));
+                    let _ = tx.send(JobMsg::Done(
+                        "the installer is closing the app and installing the new version".into(),
+                    ));
                 }
             }
             Ok(())
@@ -3802,7 +3807,7 @@ impl App {
                     .on_hover_text(if same {
                         "This version is already running"
                     } else {
-                        "Start the selected release"
+                        "Swap the app to the selected release — it closes, the exe is replaced and the picked version starts"
                     })
                     .clicked()
                 {
@@ -4040,8 +4045,8 @@ impl App {
                                 }
                                 Ok(InstallAction::InstallerStarted) => {
                                     self.log(format!(
-                                        "installer for v{} started",
-                                        l.version
+                                        "installer for v{} started — it closes this app, installs v{} and restarts it",
+                                        l.version, l.version
                                     ));
                                 }
                                 Err(e) => self.log(format!("ERROR: {e}")),

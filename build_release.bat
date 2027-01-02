@@ -59,20 +59,39 @@ if not exist "%ZIP%" (echo Compress-Archive did not produce %ZIP% & goto fail)
 rem ==================== installer (IExpress) ====================
 echo Building installer (IExpress)...
 
-rem -- the install script the installer runs: copy the exe to
-rem    %LOCALAPPDATA%\DBTB-Mod-Loader and create a Desktop shortcut
+rem -- the install script the installer runs: force-close every running
+rem    copy of the app (it locks its own exe, which is what made updates
+rem    from old versions fail with "file in use"), wait until the exe is
+rem    writable, copy the new exe to %LOCALAPPDATA%\DBTB-Mod-Loader,
+rem    refresh the desktop shortcut and start the new version. IExpress
+rem    shows nothing (no FinishMessage) — the app just closes and reopens.
 > "%STAGE2%\install.ps1" (
     echo $ErrorActionPreference = 'Stop'
     echo $dest = Join-Path $env:LOCALAPPDATA 'DBTB-Mod-Loader'
     echo New-Item -ItemType Directory -Force -Path $dest ^| Out-Null
-    echo Copy-Item -Force ^(Join-Path $PSScriptRoot 'dbtb-mod-loader.exe'^) $dest
+    echo $target = Join-Path $dest 'dbtb-mod-loader.exe'
+    echo # a running app locks its own exe - force-close every copy first
+    echo Get-Process -Name 'dbtb-mod-loader' -ErrorAction SilentlyContinue ^| Stop-Process -Force -ErrorAction SilentlyContinue
+    echo Start-Sleep -Milliseconds 300
+    echo # wait until the exe can be opened for writing ^(max ~15 s^)
+    echo for ^($i = 0; $i -lt 60; $i++^) {
+    echo     if ^(-not ^(Test-Path -LiteralPath $target^)^) { break }
+    echo     try {
+    echo         $fs = [System.IO.File]::Open^($target, 'Open', 'ReadWrite', 'None'^)
+    echo         $fs.Close^(^)
+    echo         break
+    echo     } catch {
+    echo         Start-Sleep -Milliseconds 250
+    echo     }
+    echo }
+    echo Copy-Item -Force ^(Join-Path $PSScriptRoot 'dbtb-mod-loader.exe'^) $target
     echo $ws  = New-Object -ComObject WScript.Shell
     echo $lnk = $ws.CreateShortcut^(^(Join-Path ^([Environment]::GetFolderPath^('Desktop'^)^) 'DBTB Mod Loader.lnk'^)^)
-    echo $lnk.TargetPath      = ^(Join-Path $dest 'dbtb-mod-loader.exe'^)
+    echo $lnk.TargetPath      = $target
     echo $lnk.WorkingDirectory = $dest
-    echo $lnk.IconLocation     = ^(Join-Path $dest 'dbtb-mod-loader.exe'^) + ',0'
+    echo $lnk.IconLocation     = $target + ',0'
     echo $lnk.Save^(^)
-    echo Write-Host 'Installed to' $dest
+    echo Start-Process -FilePath $target -WorkingDirectory $dest
 )
 
 rem -- IExpress is picky about spaces; prefer the 8.3 short path when the
@@ -118,7 +137,7 @@ set "SED=%TEMP%\dbtb-setup-%VER%.sed"
     echo [Strings]
     echo InstallPrompt=
     echo DisplayLicense=
-    echo FinishMessage=DBTB Mod Loader v%VER% has been installed.
+    echo FinishMessage=
     echo TargetName=%TEMPS%\DBTB-Mod-Loader-Setup-%VER%.exe
     echo FriendlyName=DBTB Mod Loader %VER% Setup
     echo AppLaunched=powershell.exe -NoProfile -ExecutionPolicy Bypass -File install.ps1

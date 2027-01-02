@@ -1,5 +1,44 @@
 # Changelog
 
+## v1.8.4
+
+### Fixed: the in-app updater really closes and reopens the app now
+
+- **Updates from any old version (1.5.0 and up) work again.** The updater
+  used to download the Setup installer and start it while the app was still
+  running — but a running app locks its own exe, so the installer's copy
+  step failed with "the file is in use by another process" (visible in the
+  Windows Event Log) while IExpress still announced "has been installed".
+  Nothing was ever replaced and the app never closed, so every retry hit
+  the same wall. Two changes fix this for good:
+  - **The updater prefers the portable zip.** It is installed the way the
+    app always promised: download → the app closes itself → the new exe is
+    swapped in at the same path → the new version starts. Desktop shortcut
+    and taskbar pin keep opening the newest version. The Setup installer is
+    only the fallback now.
+  - **The Setup installer force-closes the app first.** Its install script
+    now stops every running copy of the loader, waits until the exe is
+    writable, copies, refreshes the desktop shortcut and starts the new
+    version by itself. So even an old 1.5.0 client — whose own updater
+    still downloads the installer — ends up closed, updated and reopened.
+    The installer also no longer pops a "has been installed" message; it
+    just does it.
+- **The Releases version selector truly switches versions.** Switching used
+  to launch the selected release from its own folder next to the app,
+  leaving the desktop shortcut and taskbar pin on the old copy — and the
+  swapped-in version and the shortcut slowly drifted apart. Switching now
+  goes through the same in-place swap as an update: pick v1.5.0 while
+  running v1.8.4 and the app closes, the exe is replaced and v1.5.0 opens,
+  exactly the version the shortcut opens from then on.
+- **The swapper force-closes lingering copies.** If a second loader window
+  was open during an update, it used to keep the old exe busy; the swapper
+  now stops leftover loader processes before finishing the swap, so the
+  new version always takes over cleanly.
+- The Inno Setup installer (GitHub Actions pipeline) gets the same
+  treatment: it installs to the same per-user location as the IExpress
+  installer, force-closes a running app before replacing (`CloseApplications=force`)
+  and starts the new version after silent installs too.
+
 ## v1.8.3
 
 ### Fixed: preset-swap (reassignment) mods now combine with each other

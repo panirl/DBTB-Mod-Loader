@@ -47,11 +47,16 @@ impl ReleaseInfo {
             .find(|a| a.name.to_lowercase().contains("portable") && a.name.to_lowercase().ends_with(".zip"))
     }
 
+    /// The asset the in-app updater installs. The portable zip is preferred:
+    /// it is swapped in at the running exe's own path (download → the app
+    /// closes → swap → the new version starts). The Setup installer is only
+    /// the fallback; its script force-closes the running app first, but the
+    /// zip path is smoother and never blocked by a file lock.
     pub fn preferred_asset(&self) -> Option<&Asset> {
-        self.installer_asset()
-            .or_else(|| self.portable_asset())
-            .or_else(|| self.assets.iter().find(|a| a.name.to_lowercase().ends_with(".exe")))
+        self.portable_asset()
+            .or_else(|| self.installer_asset())
             .or_else(|| self.assets.iter().find(|a| a.name.to_lowercase().ends_with(".zip")))
+            .or_else(|| self.assets.iter().find(|a| a.name.to_lowercase().ends_with(".exe")))
     }
 }
 
@@ -357,24 +362,6 @@ pub fn scan_releases(dir: &Path) -> Vec<LocalRelease> {
     out
 }
 
-fn extract_zip(zip_path: &Path, dest: &Path) -> Result<(), String> {
-    let raw = std::fs::read(zip_path).map_err(|e| e.to_string())?;
-    let entries = crate::ziprd::read_zip(&raw)?;
-    let entries = crate::ziprd::strip_top_folder(entries);
-    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-    for e in entries {
-        if e.name.contains("..") || e.name.starts_with('/') {
-            return Err(format!("unsafe path in zip: {}", e.name));
-        }
-        let out = dest.join(e.name.replace('\\', "/"));
-        if let Some(parent) = out.parent() {
-            std::fs::create_dir_all(parent).map_err(|er| er.to_string())?;
-        }
-        std::fs::write(&out, &e.data).map_err(|er| format!("{}: {er}", out.display()))?;
-    }
-    Ok(())
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallAction {
     InstallerStarted,
@@ -391,11 +378,19 @@ fn spawn(path: &Path) -> Result<(), String> {
 // ------------------------------------------------------------ self-update
 //
 // The exe lives at ONE fixed path for the whole lifetime of an install.
-// Updates replace that exact file in place, so the desktop shortcut, the
-// taskbar pin and every menu entry keep pointing at the same path — and
-// therefore always open the newest version. Nothing versioned is created
-// next to the app; the downloaded release zip stays in the releases folder
-// and nothing else of the old version survives.
+// Every version change — update, downgrade, switch from the Releases
+// selector — replaces that exact file in place, so the desktop shortcut,
+// the taskbar pin and every menu entry keep pointing at the same path —
+// and therefore always open the newest (or selected) version. Nothing
+// versioned is created next to the app; the downloaded release stays in
+// the releases folder and nothing else of the old version survives.
+//
+// Portable releases (zip or bare exe) are staged as `<exe>.new` next to
+// the running exe; the app exits; a hidden PowerShell swapper renames the
+// old exe away (a rename works even while the file is running), moves the
+// new one into place and starts it. Installer releases are started whole;
+// their install script force-closes the running app first, so it can
+// never hit the "file in use" failure on a locked exe.
 
 /// Fixed exe name of the app.
 pub const EXE_NAME: &str = "dbtb-mod-loader.exe";
@@ -446,11 +441,12 @@ fn exe_from_zip(zip_path: &Path) -> Result<Vec<u8>, String> {
     Ok(exe.data.clone())
 }
 
-/// Spawn the hidden swapper: it waits for this process to exit, replaces the
-/// exe at its fixed path with the staged new version, removes the old file,
-/// refreshes the desktop shortcut (same fixed target — shortcut and taskbar
-/// pin stay valid) and starts the new version. This process can exit right
-/// after the swapper has been started.
+/// Spawn the hidden swapper: it waits for this process to exit, force-closes
+/// any lingering copy of the app (a second window would otherwise keep the
+/// old exe busy), replaces the exe at its fixed path with the staged new
+/// version, removes the old file, refreshes the desktop shortcut (same
+/// fixed target — shortcut and taskbar pin stay valid) and starts the new
+/// version. This process can exit right after the swapper has been started.
 fn spawn_swapper() -> Result<(), String> {
     let (exe, dir, new) = exe_paths()?;
     let pid = std::process::id();
@@ -467,6 +463,8 @@ fn spawn_swapper() -> Result<(), String> {
          $exe = '{exe}'\n\
          $new = '{new}'\n\
          $old = '{old}'\n\
+         taskkill /IM {img} /F 2> $null | Out-Null\n\
+         Start-Sleep -Milliseconds 300\n\
          for ($i = 0; $i -lt 40; $i++) {{\n\
          \x20 if (Test-Path -LiteralPath $old) {{ Remove-Item -Force -LiteralPath $old }}\n\
          \x20 if (-not (Test-Path -LiteralPath $old)) {{ break }}\n\
@@ -494,6 +492,7 @@ fn spawn_swapper() -> Result<(), String> {
         old = ps_q(&old_name),
         dir = ps_q(&dir_s),
         lnk = ps_q(&format!("{SHORTCUT_NAME}.lnk")),
+        img = EXE_NAME,
     );
     crate::http::quiet(Command::new("powershell"))
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
@@ -502,15 +501,35 @@ fn spawn_swapper() -> Result<(), String> {
     Ok(())
 }
 
-/// Install an update from a downloaded portable zip: stage the new exe next
-/// to the running one (`<exe>.new`), start the hidden swapper and tell the
-/// caller to exit. The zip itself stays where it is (the releases folder).
-pub fn install_portable_update(zip_path: &Path) -> Result<InstallAction, String> {
+/// Stage `bytes` as the next version of the RUNNING exe: write them to
+/// `<exe>.new` next to it, start the hidden swapper and tell the caller to
+/// exit. Works no matter where the app is run from — the fixed install
+/// path, a portable folder, anywhere — because the swap happens at the
+/// running exe's own path, which the shortcut and taskbar pin point at.
+fn stage_and_swap(bytes: &[u8]) -> Result<InstallAction, String> {
     let (_exe, _dir, new) = exe_paths()?;
-    let bytes = exe_from_zip(zip_path)?;
-    std::fs::write(&new, &bytes).map_err(|e| format!("{}: {e}", new.display()))?;
+    std::fs::write(&new, bytes).map_err(|e| format!("{}: {e}", new.display()))?;
     spawn_swapper()?;
     Ok(InstallAction::AppLaunched)
+}
+
+/// Install an update from a downloaded portable zip: pull the app exe out
+/// of the zip, stage it next to the running one (`<exe>.new`), start the
+/// hidden swapper and tell the caller to exit. The zip itself stays where
+/// it is (the releases folder).
+pub fn install_portable_update(zip_path: &Path) -> Result<InstallAction, String> {
+    let bytes = exe_from_zip(zip_path)?;
+    stage_and_swap(&bytes)
+}
+
+/// Install an update from a bare app exe (a portable folder release):
+/// stage it next to the running exe and swap, exactly like the zip path.
+pub fn install_portable_exe(exe_path: &Path) -> Result<InstallAction, String> {
+    let bytes = std::fs::read(exe_path).map_err(|e| e.to_string())?;
+    if bytes.len() < 2 || &bytes[..2] != b"MZ" {
+        return Err("this file is not a Windows program".into());
+    }
+    stage_and_swap(&bytes)
 }
 
 /// Remove leftovers of finished updates and of the old versioned install
@@ -552,8 +571,13 @@ pub fn cleanup_stale_update_files() {
     }
 }
 
-/// Launch a locally downloaded release. The caller should exit the app on
-/// `AppLaunched` so the new version can take over.
+/// Switch the running app to a locally downloaded release. Portable and
+/// zip releases are swapped in at the RUNNING exe's path — the same
+/// mechanism an update uses — so the desktop shortcut and taskbar pin
+/// open exactly the version that was picked, even after a downgrade.
+/// Installer exes are started whole; their install script force-closes
+/// the running app, replaces the exe at the install path and starts the
+/// new version. The caller should exit the app on `AppLaunched`.
 pub fn launch_local(local: &LocalRelease) -> Result<InstallAction, String> {
     match local.kind {
         ReleaseKind::Installer => {
@@ -566,17 +590,9 @@ pub fn launch_local(local: &LocalRelease) -> Result<InstallAction, String> {
             } else {
                 local.path.clone()
             };
-            spawn(&exe)?;
-            Ok(InstallAction::AppLaunched)
+            install_portable_exe(&exe)
         }
-        ReleaseKind::Zip => {
-            let dest = releases_dir().join(local.version.clone());
-            extract_zip(&local.path, &dest)?;
-            write_release_json(&dest, &local.version, &local.name, "dbtb-mod-loader.exe", "portable")?;
-            let exe = find_exe(&dest).ok_or_else(|| format!("no exe in {}", dest.display()))?;
-            spawn(&exe)?;
-            Ok(InstallAction::AppLaunched)
-        }
+        ReleaseKind::Zip => install_portable_update(&local.path),
     }
 }
 
@@ -598,10 +614,12 @@ fn write_release_json(
     std::fs::write(dir.join("release.json"), j).map_err(|e| e.to_string())
 }
 
-/// Download the preferred asset of a GitHub release and install it. Installer
-/// exes are started (they manage their own fixed install location); portable
-/// zips update the running app in place — the new exe replaces the current
-/// one at the same fixed path and the app restarts into the new version.
+/// Download the preferred asset of a GitHub release and install it. The
+/// portable zip (preferred) updates the running app in place: the new exe
+/// replaces the current one at the same fixed path and the app restarts
+/// into the new version. A Setup installer exe is started instead when no
+/// zip exists; its script force-closes the running app, installs and
+/// relaunches, so old versions (1.5.0 and up) can always update too.
 pub fn download_and_install(info: &ReleaseInfo) -> Result<InstallAction, String> {
     let asset = info.preferred_asset().ok_or("this release has no installer or portable zip")?;
     let dir = releases_dir();
@@ -716,6 +734,7 @@ mod tests {
 
     #[test]
     fn asset_preference() {
+        // the portable zip is preferred: it swaps the running exe in place
         let r = ReleaseInfo {
             tag: "v1.0.0".into(),
             name: "x".into(),
@@ -727,6 +746,9 @@ mod tests {
                 Asset { name: "DBTB-Setup-1.0.0.exe".into(), url: "u2".into(), size: 2 },
             ],
         };
-        assert_eq!(r.preferred_asset().unwrap().name, "DBTB-Setup-1.0.0.exe");
+        assert_eq!(r.preferred_asset().unwrap().name, "DBTB-1.0.0-portable.zip");
+        // the installer is the fallback when a release ships no zip
+        let r2 = ReleaseInfo { assets: vec![r.assets[1].clone()], ..r };
+        assert_eq!(r2.preferred_asset().unwrap().name, "DBTB-Setup-1.0.0.exe");
     }
 }

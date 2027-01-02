@@ -173,14 +173,19 @@ downloadable file.
 - **Check on startup** — a checkbox in the Updates tab. When a newer release
   is found on GitHub a window opens with the release notes and an
   **Install update** button; nothing downloads without your confirmation.
-- **Install update** downloads the release asset (installer exe preferred,
-  portable zip otherwise) into `releases\` next to the app. An installer is
-  started right away; a portable zip is extracted to `releases\<version>\`
-  and the new version launches immediately (the old window closes).
+- **Install update** downloads the portable zip into `releases\` next to the
+  app, then the app **closes itself, swaps the new exe in at the same path
+  and restarts as the new version** — the desktop shortcut and the taskbar
+  pin always open the newest version. The Setup installer exe is only the
+  fallback (when a release ships no zip); its script force-closes the
+  running app first, installs and relaunches, so updates from older
+  versions (1.5.0 and up) go through as well.
 - **Releases** — the Scan / Open folder / Folder… buttons check the folder
   where previously downloaded releases are kept. When at least one release
   different from the running version is found, a **version selector**
-  appears; switching asks for confirmation first:
+  appears; switching asks for confirmation first. Switching uses the same
+  in-place swap as an update — the app closes, the exe is replaced and the
+  picked version opens, so shortcut and taskbar pin follow the switch:
 
   > Older releases may break current mods and app capabilities and can
   > behave unpredictably.
@@ -193,8 +198,9 @@ Releases are Windows installs, both artifacts always present:
 
 - `DBTB-Mod-Loader-<version>-portable.zip` — unzip anywhere, run
   `dbtb-mod-loader.exe`.
-- `DBTB-Mod-Loader-Setup-<version>.exe` — installer (copies the exe to
-  `%LOCALAPPDATA%\DBTB-Mod-Loader`, optional Desktop shortcut, app icon).
+- `DBTB-Mod-Loader-Setup-<version>.exe` — installer (force-closes a running
+  copy, copies the exe to `%LOCALAPPDATA%\DBTB-Mod-Loader`, optional Desktop
+  shortcut, app icon, starts the app).
 
 ## What it does (CPK side)
 

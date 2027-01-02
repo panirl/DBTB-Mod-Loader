@@ -1,6 +1,6 @@
 [package]
 name = "dbtb-mod-manager"
-version = "1.8.3"
+version = "1.8.4"
 edition = "2021"
 description = "DBTB Mod Loader — a native Windows app to load custom local-side cosmetic mods in Dragon Ball: The Breakers (CPK browsing, hashed-name resolution, mod merging with priority handling)."
 build = "build.rs"

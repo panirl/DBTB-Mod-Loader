@@ -3,7 +3,7 @@
 ;   ISCC /DMyAppVersion=1.2.3 installer\dbtb-mod-loader.iss
 
 #ifndef MyAppVersion
-#define MyAppVersion "1.8.1"
+#define MyAppVersion "1.8.4"
 #endif
 
 #define MyAppName "DBTB Mod Loader"
@@ -15,7 +15,9 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher=panirl
 AppPublisherURL=https://github.com/panirl/DBTB-Mod-Loader
-DefaultDirName={autopf}\{#MyAppName}
+; install next to the user's own files (no admin needed, no Program Files
+; locks) — the same fixed location the IExpress installer uses
+DefaultDirName={localappdata}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExe}
 OutputBaseFilename=DBTB-Mod-Loader-Setup-{#MyAppVersion}
@@ -25,6 +27,10 @@ SolidCompression=yes
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 WizardStyle=modern
+; a running app locks its own exe — force-close it before replacing so an
+; update can never fail with "file in use" (updates from old versions)
+CloseApplications=force
+RestartApplications=no
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional icons:"
@@ -38,7 +44,9 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#MyAppExe}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
+; always start the new version after an install or update — silent installs
+; included, so an in-app update lands as "app closes, new version opens"
+Filename: "{app}\{#MyAppExe}"; Flags: nowait runasoriginaluser postinstall
 
 [UninstallDelete]
 ; leave the game folder and downloads alone; only remove what we installed
